@@ -247,4 +247,102 @@ describe('Collaborative Code Editor Backend E2E', () => {
     });
     assert.equal(allowedEdit.status, 200, `Expected 200 for editor PUT, got ${allowedEdit.status}`);
   });
+
+  it('enforces live Socket.io role demotion and member removal without reconnect', async () => {
+    const ownerSocket = io(BASE_URL, { auth: { token: ownerToken }, transports: ['websocket'] });
+    const memberSocket = io(BASE_URL, { auth: { token: memberToken }, transports: ['websocket'] });
+    activeSockets.push(ownerSocket, memberSocket);
+
+    await Promise.all([
+      waitForEvent(ownerSocket, 'connect'),
+      waitForEvent(memberSocket, 'connect'),
+    ]);
+
+    const ownerSyncPromise = waitForEvent(ownerSocket, 'sync-state');
+    const memberSyncPromise = waitForEvent(memberSocket, 'sync-state');
+
+    ownerSocket.emit('join-file', { fileId });
+    memberSocket.emit('join-file', { fileId });
+
+    const [ownerSync, memberSync] = await Promise.all([ownerSyncPromise, memberSyncPromise]);
+    assert.equal(ownerSync.role, 'owner');
+    assert.equal(memberSync.role, 'editor');
+
+    // 1. As an editor, member's live Yjs edit should broadcast to owner
+    const memberDoc = new Y.Doc();
+    if (memberSync.update) Y.applyUpdate(memberDoc, new Uint8Array(memberSync.update));
+
+    const ownerReceivesEdit = waitForEvent(ownerSocket, 'yjs-update');
+    memberDoc.getText('monaco').insert(0, '// editor live edit\n');
+    memberSocket.emit('yjs-update', { fileId, update: Y.encodeStateAsUpdate(memberDoc) });
+
+    const broadcastPayload = await ownerReceivesEdit;
+    const syncedDoc = new Y.Doc();
+    Y.applyUpdate(syncedDoc, new Uint8Array(broadcastPayload.update ?? broadcastPayload));
+    assert.ok(
+      syncedDoc.getText('monaco').toString().includes('// editor live edit'),
+      'Expected owner to receive editor live Yjs update'
+    );
+
+    // 2. Live demotion (editor -> viewer): socket receives role-updated and edits are blocked immediately
+    const roleUpdatedPromise = waitForEvent(memberSocket, 'role-updated');
+    const demoteRes = await api(ROUTES.memberRole(workspaceId, memberId), {
+      method: 'PATCH',
+      token: ownerToken,
+      body: { role: 'viewer' },
+    });
+    assert.equal(demoteRes.status, 200, `Demote failed: ${JSON.stringify(demoteRes.data)}`);
+
+    const roleEvent = await roleUpdatedPromise;
+    assert.equal(roleEvent.workspaceId, workspaceId);
+    assert.equal(roleEvent.fileId, fileId);
+    assert.equal(roleEvent.role, 'viewer');
+
+    memberDoc.getText('monaco').insert(0, '// illegal after demote\n');
+    const demoteErrPromise = waitForEvent(memberSocket, 'error-message');
+    memberSocket.emit('yjs-update', { fileId, update: Y.encodeStateAsUpdate(memberDoc) });
+    const demoteErr = await demoteErrPromise;
+    assert.equal(demoteErr, 'Viewers cannot edit this file');
+
+    // 3. Live member removal: socket receives access-revoked, edits are blocked, and broadcasts stop
+    const revokedPromise = waitForEvent(memberSocket, 'access-revoked');
+    const removeRes = await api(ROUTES.memberRole(workspaceId, memberId), {
+      method: 'DELETE',
+      token: ownerToken,
+    });
+    assert.equal(removeRes.status, 200, `Remove member failed: ${JSON.stringify(removeRes.data)}`);
+
+    const revokedEvent = await revokedPromise;
+    assert.equal(revokedEvent.workspaceId, workspaceId);
+    assert.equal(revokedEvent.fileId, fileId);
+    assert.equal(revokedEvent.reason, 'Removed from workspace');
+
+    memberDoc.getText('monaco').insert(0, '// illegal after removal\n');
+    const removedErrPromise = waitForEvent(memberSocket, 'error-message');
+    memberSocket.emit('yjs-update', { fileId, update: Y.encodeStateAsUpdate(memberDoc) });
+    const removedErr = await removedErrPromise;
+    assert.equal(removedErr, 'You do not have access to this file');
+
+    // Confirm removed member no longer receives live edits from owner
+    let receivedLeakedUpdate = false;
+    const onLeakedUpdate = () => {
+      receivedLeakedUpdate = true;
+    };
+    memberSocket.on('yjs-update', onLeakedUpdate);
+
+    const ownerDoc = new Y.Doc();
+    if (ownerSync.update) Y.applyUpdate(ownerDoc, new Uint8Array(ownerSync.update));
+    ownerDoc.getText('monaco').insert(0, '// private owner edit\n');
+    ownerSocket.emit('yjs-update', { fileId, update: Y.encodeStateAsUpdate(ownerDoc) });
+
+    await new Promise((r) => setTimeout(r, 300));
+    memberSocket.off('yjs-update', onLeakedUpdate);
+    assert.equal(receivedLeakedUpdate, false, 'Removed member should not receive live yjs-update broadcasts');
+
+    // Confirm removed member cannot re-join the file
+    const rejoinErrPromise = waitForEvent(memberSocket, 'error-message');
+    memberSocket.emit('join-file', { fileId });
+    const rejoinErr = await rejoinErrPromise;
+    assert.equal(rejoinErr, 'Access denied to this workspace');
+  });
 });

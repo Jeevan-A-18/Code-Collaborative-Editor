@@ -5,9 +5,8 @@ import Workspace from '../models/Workspace.js';
 import File from '../models/Files.js';
 import { getUserRole } from '../middlewares/roleMiddleware.js';
 
-
 const activeDocs = new Map();
-
+let ioInstance = null;
 
 const getOrLoadDoc = (file) => {
   const fileId = file._id.toString();
@@ -21,7 +20,6 @@ const getOrLoadDoc = (file) => {
   if (file.yjsState && file.yjsState.length > 0) {
     Y.applyUpdate(doc, new Uint8Array(file.yjsState));
   } else if (file.content) {
-
     doc.getText('monaco').insert(0, file.content);
   }
 
@@ -30,14 +28,12 @@ const getOrLoadDoc = (file) => {
   return entry;
 };
 
-
 const saveDocToDB = async (fileId, doc) => {
   const yjsState = Buffer.from(Y.encodeStateAsUpdate(doc));
   const content = doc.getText('monaco').toString();
 
   await File.findByIdAndUpdate(fileId, { yjsState, content });
 };
-
 
 const scheduleSave = (fileId, entry) => {
   if (entry.saveTimer) {
@@ -54,8 +50,96 @@ const scheduleSave = (fileId, entry) => {
   }, 2000);
 };
 
+const cleanupDocIfEmpty = async (fileId, { skipSave = false } = {}) => {
+  const room = ioInstance?.sockets.adapter.rooms.get(fileId);
+  if (!room || room.size === 0) {
+    const entry = activeDocs.get(fileId);
+    if (entry) {
+      if (entry.saveTimer) clearTimeout(entry.saveTimer);
+      if (!skipSave) {
+        await saveDocToDB(fileId, entry.doc).catch((err) =>
+          console.error('Final save failed:', err.message)
+        );
+      }
+      activeDocs.delete(fileId);
+    }
+  }
+};
+
+const leaveCurrentFile = async (socket, { skipSave = false } = {}) => {
+  const fileId = socket.data.fileId;
+  if (!fileId) return;
+
+  socket.leave(fileId);
+  socket.to(fileId).emit('user-left', {
+    userId: socket.user._id,
+    username: socket.user.username,
+  });
+
+  socket.data.fileId = null;
+  socket.data.workspaceId = null;
+  socket.data.role = null;
+
+  await cleanupDocIfEmpty(fileId, { skipSave });
+};
+
+export const syncMemberRole = (workspaceId, userId, newRole) => {
+  if (!ioInstance) return;
+  const wsId = workspaceId.toString();
+  const targetUserId = userId.toString();
+
+  for (const socket of ioInstance.sockets.sockets.values()) {
+    if (socket.data.workspaceId === wsId && socket.data.userId === targetUserId) {
+      socket.data.role = newRole;
+      socket.emit('role-updated', {
+        workspaceId: wsId,
+        fileId: socket.data.fileId,
+        role: newRole,
+      });
+    }
+  }
+};
+
+export const revokeMemberAccess = async (workspaceId, userId) => {
+  if (!ioInstance) return;
+  const wsId = workspaceId.toString();
+  const targetUserId = userId.toString();
+  const sockets = [...ioInstance.sockets.sockets.values()];
+
+  for (const socket of sockets) {
+    if (socket.data.workspaceId === wsId && socket.data.userId === targetUserId) {
+      const fileId = socket.data.fileId;
+      await leaveCurrentFile(socket);
+      socket.emit('access-revoked', {
+        workspaceId: wsId,
+        fileId,
+        reason: 'Removed from workspace',
+      });
+    }
+  }
+};
+
+export const revokeWorkspaceAccess = async (workspaceId) => {
+  if (!ioInstance) return;
+  const wsId = workspaceId.toString();
+  const sockets = [...ioInstance.sockets.sockets.values()];
+
+  for (const socket of sockets) {
+    if (socket.data.workspaceId === wsId) {
+      const fileId = socket.data.fileId;
+      await leaveCurrentFile(socket, { skipSave: true });
+      socket.emit('access-revoked', {
+        workspaceId: wsId,
+        fileId,
+        reason: 'Workspace deleted',
+      });
+    }
+  }
+};
+
 export const setupSocket = (io) => {
-  
+  ioInstance = io;
+
   io.use(async (socket, next) => {
     try {
       let token = socket.handshake.auth?.token;
@@ -77,47 +161,16 @@ export const setupSocket = (io) => {
       }
 
       socket.user = user;
+      socket.data.userId = user._id.toString();
       next();
     } catch (error) {
       next(new Error('Invalid or expired token'));
     }
   });
 
-  
   io.on('connection', (socket) => {
     console.log(`Connected: ${socket.user.username} (${socket.id})`);
 
-    let currentFileId = null;
-    let currentRole = null;
-
-    const leaveCurrentFile = async () => {
-      if (!currentFileId) return;
-
-      const fileId = currentFileId;
-      socket.leave(fileId);
-      socket.to(fileId).emit('user-left', {
-        userId: socket.user._id,
-        username: socket.user.username,
-      });
-
-      currentFileId = null;
-      currentRole = null;
-
-      
-      const room = io.sockets.adapter.rooms.get(fileId);
-      if (!room || room.size === 0) {
-        const entry = activeDocs.get(fileId);
-        if (entry) {
-          if (entry.saveTimer) clearTimeout(entry.saveTimer);
-          await saveDocToDB(fileId, entry.doc).catch((err) =>
-            console.error('Final save failed:', err.message)
-          );
-          activeDocs.delete(fileId);
-        }
-      }
-    };
-
-    
     socket.on('join-file', async ({ fileId }) => {
       try {
         if (!fileId) {
@@ -139,36 +192,38 @@ export const setupSocket = (io) => {
           return socket.emit('error-message', 'Access denied to this workspace');
         }
 
-        await leaveCurrentFile();
+        await leaveCurrentFile(socket);
 
-        currentFileId = file._id.toString();
-        currentRole = role;
-        socket.join(currentFileId);
+        socket.data.fileId = file._id.toString();
+        socket.data.workspaceId = workspace._id.toString();
+        socket.data.role = role;
+        socket.join(socket.data.fileId);
 
         const entry = getOrLoadDoc(file);
 
         // Send the full current document to the joining user
         socket.emit('sync-state', {
-          fileId: currentFileId,
-          role: currentRole,
+          fileId: socket.data.fileId,
+          role: socket.data.role,
           update: Y.encodeStateAsUpdate(entry.doc),
         });
 
-        socket.to(currentFileId).emit('user-joined', {
+        socket.to(socket.data.fileId).emit('user-joined', {
           userId: socket.user._id,
           username: socket.user.username,
-          role: currentRole,
+          role: socket.data.role,
         });
       } catch (error) {
         socket.emit('error-message', 'Failed to join file');
       }
     });
 
-    
     socket.on('yjs-update', ({ fileId, update }) => {
-      if (!fileId || fileId !== currentFileId) return;
+      if (!fileId || fileId !== socket.data.fileId) {
+        return socket.emit('error-message', 'You do not have access to this file');
+      }
 
-      if (currentRole !== 'owner' && currentRole !== 'editor') {
+      if (socket.data.role !== 'owner' && socket.data.role !== 'editor') {
         return socket.emit('error-message', 'Viewers cannot edit this file');
       }
 
@@ -182,10 +237,10 @@ export const setupSocket = (io) => {
       scheduleSave(fileId, entry);
     });
 
-    socket.on('leave-file', leaveCurrentFile);
+    socket.on('leave-file', () => leaveCurrentFile(socket));
 
     socket.on('disconnect', async () => {
-      await leaveCurrentFile();
+      await leaveCurrentFile(socket);
       console.log(`Disconnected: ${socket.user.username}`);
     });
   });

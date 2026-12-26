@@ -2,7 +2,11 @@ import crypto from 'crypto';
 import Workspace from '../models/Workspace.js';
 import User from '../models/User.js';
 import File from '../models/Files.js';
-
+import {
+  syncMemberRole,
+  revokeMemberAccess,
+  revokeWorkspaceAccess,
+} from '../sockets/collabSocket.js';
 
 export const createWorkspace = async (req, res) => {
   try {
@@ -23,7 +27,6 @@ export const createWorkspace = async (req, res) => {
   }
 };
 
-
 export const getWorkspaces = async (req, res) => {
   try {
     const workspaces = await Workspace.find({
@@ -36,7 +39,6 @@ export const getWorkspaces = async (req, res) => {
   }
 };
 
-
 export const getWorkspaceById = (req, res) => {
   res.status(200).json({
     workspace: req.workspace,
@@ -46,6 +48,8 @@ export const getWorkspaceById = (req, res) => {
 
 export const deleteWorkspace = async (req, res) => {
   try {
+    const workspaceId = req.workspace._id.toString();
+    await revokeWorkspaceAccess(workspaceId);
     await File.deleteMany({ workspace: req.workspace._id });
     await req.workspace.deleteOne();
     res.status(200).json({ message: 'Workspace deleted' });
@@ -53,7 +57,6 @@ export const deleteWorkspace = async (req, res) => {
     res.status(500).json({ message: error.message });
   }
 };
-
 
 export const addMember = async (req, res) => {
   try {
@@ -93,7 +96,6 @@ export const addMember = async (req, res) => {
   }
 };
 
-
 export const updateMemberRole = async (req, res) => {
   try {
     const { role } = req.body;
@@ -109,6 +111,7 @@ export const updateMemberRole = async (req, res) => {
       if (member.user.toString() === userId) {
         member.role = role;
         await workspace.save();
+        syncMemberRole(workspace._id.toString(), userId, role);
         return res.status(200).json({ members: workspace.members });
       }
     }
@@ -118,7 +121,6 @@ export const updateMemberRole = async (req, res) => {
     res.status(500).json({ message: error.message });
   }
 };
-
 
 export const removeMember = async (req, res) => {
   try {
@@ -132,6 +134,7 @@ export const removeMember = async (req, res) => {
 
     workspace.members.splice(index, 1);
     await workspace.save();
+    await revokeMemberAccess(workspace._id.toString(), userId);
 
     res.status(200).json({ message: 'Member removed', members: workspace.members });
   } catch (error) {
